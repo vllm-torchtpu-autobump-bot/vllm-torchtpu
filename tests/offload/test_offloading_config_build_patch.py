@@ -21,15 +21,18 @@ tokens_per_hash matches the runtime (PCP-patched) resolve.
 from types import SimpleNamespace
 
 import torch
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    MambaManager,
+    SlidingWindowManager,
+)
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
+    AttentionSpec,
     KVCacheConfig,
-    KVCacheGroupSpec,
+    KVCacheGroup,
     KVCacheTensor,
     MambaSpec,
     MLAAttentionSpec,
-    SlidingWindowSpec,
-    UniformTypeKVCacheSpecs,
 )
 
 from vllm_torchtpu import (
@@ -72,7 +75,7 @@ def _vllm_config(*, pcp: int, block_size: int = 4096, dcp: int = 1):
 
 
 def _kv_cache_config(block_size: int = 4096):
-    attn = FullAttentionSpec(
+    attn = AttentionSpec(
         block_size=block_size,
         num_kv_heads=4,
         head_size=128,
@@ -82,7 +85,6 @@ def _kv_cache_config(block_size: int = 4096):
         block_size=block_size,
         shapes=((3, 8192),),
         dtypes=(torch.bfloat16,),
-        mamba_cache_mode="align",
     )
     return KVCacheConfig(
         num_blocks=128,
@@ -102,8 +104,10 @@ def _kv_cache_config(block_size: int = 4096):
             ),
         ],
         kv_cache_groups=[
-            KVCacheGroupSpec(["attn"], attn),
-            KVCacheGroupSpec(["gdn"], mamba),
+            KVCacheGroup.from_layers({"attn": FullAttentionManager.layer_config(attn)}),
+            KVCacheGroup.from_layers(
+                {"gdn": MambaManager.layer_config(mamba, enable_prefix_caching=True)}
+            ),
         ],
     )
 
@@ -127,9 +131,11 @@ def _mixed_mla_kv_cache_config(block_size: int = 256, num_blocks: int = 128):
         head_size=256,
         dtype=torch.uint8,
     )
-    spec = UniformTypeKVCacheSpecs(
-        block_size=block_size,
-        kv_cache_specs={"attn": mla, "indexer": indexer},
+    group = KVCacheGroup.from_layers(
+        {
+            "attn": FullAttentionManager.layer_config(mla),
+            "indexer": FullAttentionManager.layer_config(indexer),
+        }
     )
     cache_config = CacheConfig(num_gpu_blocks_override=num_blocks)
     cache_config.kv_cache_layout = "LBNHC"
@@ -137,9 +143,7 @@ def _mixed_mla_kv_cache_config(block_size: int = 256, num_blocks: int = 128):
         attention_config=SimpleNamespace(hisparse_config=None),
         cache_config=cache_config,
     )
-    return get_kv_cache_config_from_groups(
-        planner_config, [KVCacheGroupSpec(["attn", "indexer"], spec)], 1 << 40
-    )
+    return get_kv_cache_config_from_groups(planner_config, [group], 1 << 40)
 
 
 def _patched_offloading_config_module():
@@ -172,11 +176,13 @@ def test_pcp_scales_tokens_per_block_and_hash():
 
 def test_pcp_sizes_sliding_window_in_logical_chunks():
     module = _patched_offloading_config_module()
-    swa = SlidingWindowSpec(
-        block_size=4096,
-        num_kv_heads=4,
-        head_size=128,
-        dtype=torch.bfloat16,
+    swa = SlidingWindowManager.layer_config(
+        AttentionSpec(
+            block_size=4096,
+            num_kv_heads=4,
+            head_size=128,
+            dtype=torch.bfloat16,
+        ),
         sliding_window=8192,
     )
     kv_cache_config = KVCacheConfig(
@@ -189,7 +195,7 @@ def test_pcp_sizes_sliding_window_in_logical_chunks():
                 block_stride=2048,
             )
         ],
-        kv_cache_groups=[KVCacheGroupSpec(["swa"], swa)],
+        kv_cache_groups=[KVCacheGroup.from_layers({"swa": swa})],
     )
 
     config = module.build_offloading_config(_vllm_config(pcp=8), kv_cache_config)
