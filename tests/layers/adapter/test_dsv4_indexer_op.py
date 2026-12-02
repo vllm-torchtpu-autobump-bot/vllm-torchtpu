@@ -21,6 +21,7 @@ import pytest
 import torch
 from jax import export
 from jax.sharding import AbstractDevice, AbstractMesh, use_abstract_mesh
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
 from vllm_torchtpu import envs
@@ -52,8 +53,10 @@ def test_indexer_cache_spec_is_raw_uint8(block_size, expected_ratio):
     cache.cache_config = SimpleNamespace(block_size=block_size)
     cache.compress_ratio = 4
 
-    spec = cache.get_kv_cache_spec(SimpleNamespace())
+    layer_config = cache.get_kv_cache_config(SimpleNamespace())
+    spec = layer_config.spec
 
+    assert layer_config.manager_cls is FullAttentionManager
     assert isinstance(spec, MLAAttentionSpec)
     assert spec.dtype == torch.uint8
     assert spec.block_size == block_size

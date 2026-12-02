@@ -30,7 +30,8 @@ from vllm.distributed import (
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.models.deepseek_v4 import attention as dsv4_attention
-from vllm.v1.kv_cache_interface import KVCacheSpec, MLAAttentionSpec
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import KVCacheLayerConfig, MLAAttentionSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_torchtpu import rope_in_graph
@@ -187,10 +188,10 @@ class VllmDeepseekV4MLAAttention(
             for module in self.modules():
                 if (
                     module is not self
-                    and hasattr(module, "get_kv_cache_spec")
+                    and hasattr(module, "get_kv_cache_config")
                     and module.__class__.__name__ == "DeepseekV4Attention"
                 ):
-                    module.get_kv_cache_spec = self.get_kv_cache_spec
+                    module.get_kv_cache_config = self.get_kv_cache_config
         finally:
             dsv4_attention.DeepseekV4Indexer = orig_indexer
             dsv4_attention.DeepseekCompressor = orig_compressor
@@ -256,8 +257,8 @@ class VllmDeepseekV4MLAAttention(
     def get_attn_backend(self) -> type[AttentionBackend]:
         return DeepseekV4TPUAttentionBackend
 
-    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec | None:
-        """Derive the main compressed-KV cache spec, or None for SWA-only layers."""
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig | None:
+        """Derive the main compressed-KV cache config, or None for SWA-only layers."""
         if self.compress_ratio <= 1:
             return None
 
@@ -274,7 +275,7 @@ class VllmDeepseekV4MLAAttention(
             # quantization and dequantization on every access. Its cache is a
             # small share of the total, so the extra width is cheap.
             head_size = 512 * 2
-        return MLAAttentionSpec(
+        spec = MLAAttentionSpec(
             block_size=block_size,
             num_kv_heads=1,
             head_size=head_size,
@@ -282,6 +283,7 @@ class VllmDeepseekV4MLAAttention(
             tokens_per_state=min(comp_ratio, block_size),
             alignment=None,
         )
+        return FullAttentionManager.layer_config(spec)
 
     @property
     def attn_op(self):

@@ -30,6 +30,7 @@ from vllm.config import (
 )
 from vllm.model_executor.models import ModelRegistry
 from vllm.model_executor.models.utils import WeightsMapper
+from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 
 import vllm_torchtpu.models.vllm.deepseek_v4.model as model_mod
 from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v4.deepseek_v4_attention_op import (  # noqa: E501
@@ -224,9 +225,11 @@ def test_attention_constructs_tpu_swa_cache(monkeypatch, request, compress_ratio
     assert (
         config.compilation_config.static_forward_context[f"{prefix}.swa_cache"] is cache
     )
-    spec = cache.get_kv_cache_spec(config)
+    layer_config = cache.get_kv_cache_config(config)
+    assert layer_config.manager_cls is SlidingWindowManager
+    assert layer_config.manager_config.params.sliding_window == 128
+    spec = layer_config.spec
     assert spec.block_size == 128
-    assert spec.sliding_window == 128
     assert spec.dtype == torch.uint8
 
 
