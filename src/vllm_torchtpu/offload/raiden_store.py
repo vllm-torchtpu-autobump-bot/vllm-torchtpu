@@ -175,7 +175,6 @@ def _worker_kv_bytes_per_block(kv_cache_config: Any) -> int:
     """One worker's bytes per block, as vLLM's ``build_offloading_config``
     derives ``worker_kv_bytes_per_block`` from that worker's config."""
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
-        _group_kv_bytes_per_block,
         get_offloading_group_ids,
     )
 
@@ -187,7 +186,7 @@ def _worker_kv_bytes_per_block(kv_cache_config: Any) -> int:
     ):
         return kv_cache_config.kv_cache_tensors[0].size // kv_cache_config.num_blocks
     return sum(
-        _group_kv_bytes_per_block(kv_cache_config.kv_cache_groups[group_id])
+        kv_cache_config.kv_cache_groups[group_id].page_size_bytes
         for group_id in get_offloading_group_ids(kv_cache_config)
     )
 
