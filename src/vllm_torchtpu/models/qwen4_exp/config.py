@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from vllm.model_executor.models.config import Qwen4ExpForCausalLMConfig
+from vllm.model_executor.models.config import Qwen4ExpForConditionalGenerationConfig
 
 from vllm_torchtpu.block_major_pool import unified_block_major_enabled
 from vllm_torchtpu.gdn_pool_layout import unified_kv_layout_enabled_for_architecture
@@ -26,14 +26,20 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
 
-class TPUQwen4ExpConfig(Qwen4ExpForCausalLMConfig):
+class TPUQwen4ExpConfig(Qwen4ExpForConditionalGenerationConfig):
     """Upstream Qwen4Exp checks, plus the features the TPU model lacks yet."""
 
     @staticmethod
     def verify_and_update_config(vllm_config: VllmConfig) -> None:
-        Qwen4ExpForCausalLMConfig.verify_and_update_config(vllm_config)
+        Qwen4ExpForConditionalGenerationConfig.verify_and_update_config(vllm_config)
         model_config = vllm_config.model_config
         text_config = model_config.hf_text_config
+        # Upstream keeps M-RoPE so its KV layout matches a multimodal prefill;
+        # the TPU model is text-only and uses one-dimensional positions.
+        rope_parameters = getattr(text_config, "rope_parameters", None)
+        if rope_parameters is not None:
+            rope_parameters.pop("mrope_section", None)
+            rope_parameters.pop("mrope_interleaved", None)
         parallel_config = vllm_config.parallel_config
         # Each PLE layer keeps its state in a unified-pool block of its GDN
         # layer's spec (see Qwen4ExpPLELayer; transformers admits PLE only on
