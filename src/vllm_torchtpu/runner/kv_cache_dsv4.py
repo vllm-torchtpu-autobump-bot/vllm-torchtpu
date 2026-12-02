@@ -23,21 +23,14 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 import torch
-from vllm.v1.kv_cache_interface import (
-    KVCacheConfig,
-    KVCacheSpec,
-    MLAAttentionSpec,
-    SlidingWindowMLASpec,
-)
+from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec, MLAAttentionSpec
 
 from vllm_torchtpu.kernels.deepseek_v4 import csa_cache_layout
 from vllm_torchtpu.kernels.deepseek_v4.compress_and_store import (
     config as compressor_config,
 )
 from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackend
-from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v4.deepseek_v4_compressor import (
-    RunLocalStateSpec,
-)
 from vllm_torchtpu.layers.core.attention_metadata import attention_block_table_width
 from vllm_torchtpu.logger import init_logger
 
@@ -82,12 +75,13 @@ class DsV4KVCacheAllocator:
         return base + ".k_cache" if base.endswith(".indexer") else base
 
     @staticmethod
-    def _is_ds_v4_swa_layer(layer_name: str, spec: KVCacheSpec) -> bool:
+    def _is_ds_v4_swa_layer(layer_name: str) -> bool:
         """A DSv4 sliding-window cache (not a compressor state cache).
 
-        Both declare `SlidingWindowMLASpec`, so the name separates them.
+        Both are allocated by a `SlidingWindowManager`, so the name separates
+        them.
         """
-        return isinstance(spec, SlidingWindowMLASpec) and "swa_cache" in layer_name
+        return "swa_cache" in layer_name
 
     def _classify_ds_v4_layers(
         self,
@@ -107,41 +101,34 @@ class DsV4KVCacheAllocator:
         swa_layer_groups: list[list[str]] = []
         state_layer_names: list[str] = []
         for group in kv_cache_config.kv_cache_groups:
-            # vLLM's grouping compares neither the spec type nor prefix
-            # caching, so a cacheable window of the same size and block size
-            # can share a group with the run-local state; one side would then
-            # be prefix-cached wrongly. Layers keep their own spec only in the
-            # packed layout DSv4 uses; a merged group spec maps every layer
-            # to one spec, so this check cannot see a mix there.
-            run_local = {
-                isinstance(per_layer_spec(layer_name), RunLocalStateSpec)
-                for layer_name in group.layer_names
-                if layer_name not in self.runner.shared_kv_cache_layers
-            }
-            if len(run_local) > 1:
-                raise ValueError(
-                    "DeepSeek-V4 cache group mixes RunLocalStateSpec layers, "
-                    "which are not prefix-cacheable, with prefix-cacheable "
-                    f"layers: layers={group.layer_names}"
-                )
+            # Run-local compressor state (not prefix-cacheable) and cacheable
+            # windows differ in their `SlidingWindowManager.Params`, so vLLM
+            # keeps them in separate groups: a group has one manager config.
+            sliding = issubclass(group.manager_cls, SlidingWindowManager)
             swa_in_group: list[str] = []
             for layer_name in group.layer_names:
                 if layer_name in self.runner.shared_kv_cache_layers:
                     continue
                 spec = per_layer_spec(layer_name)
-                if isinstance(spec, MLAAttentionSpec):
-                    mla_layer_names.append(layer_name)
+                if not isinstance(spec, MLAAttentionSpec):
+                    role = None
+                elif not sliding:
+                    role = mla_layer_names
                 elif layer_name.endswith(self._DS_V4_STATE_CACHE_SUFFIX):
-                    state_layer_names.append(layer_name)
-                elif self._is_ds_v4_swa_layer(layer_name, spec):
-                    swa_in_group.append(layer_name)
+                    role = state_layer_names
+                elif self._is_ds_v4_swa_layer(layer_name):
+                    role = swa_in_group
                 else:
+                    role = None
+                if role is None:
                     raise ValueError(
-                        "DeepSeek-V4 layer has no known role (expected an "
-                        "MLAAttentionSpec cache, a `*.compressor.state_cache` "
-                        f"or a `*swa_cache*` layer): layer={layer_name}, "
-                        f"spec={spec}"
+                        "DeepSeek-V4 layer has no known role (expected a "
+                        "full-attention MLAAttentionSpec cache, or a "
+                        "sliding-window `*.compressor.state_cache` or "
+                        f"`*swa_cache*` layer): layer={layer_name}, "
+                        f"spec={spec}, manager={group.manager_cls.__name__}"
                     )
+                role.append(layer_name)
             if swa_in_group:
                 swa_layer_groups.append(swa_in_group)
 
