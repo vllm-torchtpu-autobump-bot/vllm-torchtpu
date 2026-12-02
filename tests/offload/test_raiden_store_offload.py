@@ -3052,7 +3052,8 @@ class TestMultiShapesGeometry(unittest.TestCase):
         per-layer specs default to that worker's. `through_kernel_geometry`
         goes through `resolve_kernel_geometry`, which decides the path. A
         `SlidingWindowManager` allocates the groups of the specs in
-        `sliding`, a `FullAttentionManager` the others."""
+        `sliding`, a `FullAttentionManager` the others. A group spec is one
+        spec or a `{layer_name: spec}` dict of the group's layers."""
         from vllm.v1.core.single_type_kv_cache_manager import (
             FullAttentionManager,
             SlidingWindowManager,
@@ -3066,20 +3067,21 @@ class TestMultiShapesGeometry(unittest.TestCase):
             else rs._resolve_multi_shapes_kv_geometry
         )
 
-        kv_cache_config = SimpleNamespace(
-            kv_cache_groups=[
-                SimpleNamespace(
-                    kv_cache_spec=s,
-                    manager_cls=(
-                        SlidingWindowManager if s in sliding else FullAttentionManager
-                    ),
-                )
-                for s in group_specs
-            ]
-        )
+        def group(s):
+            leaves = s if isinstance(s, dict) else {"layer": s}
+            return SimpleNamespace(
+                kv_cache_spec=next(iter(leaves.values())),
+                kv_cache_specs=leaves,
+                manager_cls=(
+                    SlidingWindowManager if s in sliding else FullAttentionManager
+                ),
+            )
+
+        groups = [group(s) for s in group_specs]
+        kv_cache_config = SimpleNamespace(kv_cache_groups=groups)
         if recorded is None:
             recorded = tuple(
-                leaf for s in group_specs for leaf in rs.iter_leaf_kv_cache_specs(s)
+                leaf for g in groups for leaf in rs.iter_leaf_kv_cache_specs(g)
             )
         with (
             patch.object(rs, "_all_ranks_leaf_kv_cache_specs", recorded),
@@ -3164,15 +3166,10 @@ class TestMultiShapesGeometry(unittest.TestCase):
             self.assertFalse(rs.has_multi_shapes_kv_caches())
 
     def test_full_attention_leaves_come_from_the_recorded_specs(self):
-        from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
-
         # The scheduler's config keeps the group's first leaf (MLA); the
         # drafter K/V leaf reaches the geometry from the recorded specs.
         mla, indexer, full = self._mla(), self._mla(head_size=128), self._full()
-        group = UniformTypeKVCacheSpecs(
-            block_size=256,
-            kv_cache_specs={"attn": mla, "indexer": indexer, "draft": full},
-        )
+        group = {"attn": mla, "indexer": indexer, "draft": full}
         recorded = (mla, indexer, full) * 4
         worker = self._resolve(group, recorded=recorded, through_kernel_geometry=True)
         scheduler = self._resolve(mla, recorded=recorded, through_kernel_geometry=True)
@@ -3298,10 +3295,9 @@ class TestMultiShapesFullAttentionLeaf(unittest.TestCase):
         from vllm.v1.kv_cache_interface import (
             FullAttentionSpec,
             MLAAttentionSpec,
-            UniformTypeKVCacheSpecs,
         )
 
-        from tests.offload.test_multi_shapes_kv import NUM_BLOCKS, _config
+        from tests.offload.test_multi_shapes_kv import NUM_BLOCKS, _config, _group
         from vllm_torchtpu.layers.adapter.attention import (
             PallasAttentionBackend,
             PallasMLAttentionBackend,
@@ -3335,14 +3331,7 @@ class TestMultiShapesFullAttentionLeaf(unittest.TestCase):
             )
         pages = tuple(leaf.page_size_bytes for leaf in leaves.values())
         assert pages == self.PAGES + self.PAGES[-1:] * (draft_layers - 1)
-        return _config(
-            [
-                (
-                    ",".join(leaves),
-                    UniformTypeKVCacheSpecs(block_size=block, kv_cache_specs=leaves),
-                )
-            ]
-        )
+        return _config([_group(leaves)])
 
     def _spec(
         self, kv_cache_config, recorded_configs, world_size=4, speculative_config=None

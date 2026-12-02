@@ -538,7 +538,7 @@ def _patched_geometry(block_major: bool):
             tuple(
                 leaf
                 for group in layer_outermost_config().kv_cache_groups
-                for leaf in raiden_store.iter_leaf_kv_cache_specs(group.kv_cache_spec)
+                for leaf in raiden_store.iter_leaf_kv_cache_specs(group)
             ),
         ),
     ]
