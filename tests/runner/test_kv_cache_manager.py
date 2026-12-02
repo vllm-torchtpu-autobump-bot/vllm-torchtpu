@@ -2515,8 +2515,6 @@ def test_dsv4_specs_are_exempt_from_tpu_normalization():
     packed `uint8` dtype is separately preserved by `_normalize_one_spec`'s
     integer-MLA carve-out, so dtype alone does not distinguish the two paths.)
     """
-    from vllm.v1.kv_cache_interface import SlidingWindowMLASpec
-
     from vllm_torchtpu.kv_cache_spec_normalizer import normalize_kv_cache_specs_for_tpu
 
     # A DSv4-shaped compressed main-latent spec: 1024-token logical block
@@ -2529,12 +2527,12 @@ def test_dsv4_specs_are_exempt_from_tpu_normalization():
         tokens_per_state=4,
         alignment=None,
     )
-    ds_v4_swa_spec = SlidingWindowMLASpec(
+    # The window lives on the SWA layer's manager config, not on its spec.
+    ds_v4_swa_spec = MLAAttentionSpec(
         block_size=256,
         num_kv_heads=1,
         head_size=640,
         dtype=torch.uint8,
-        sliding_window=128,
         alignment=None,
     )
     specs = {
@@ -2569,46 +2567,46 @@ def test_dsv4_specs_are_exempt_from_tpu_normalization():
     )
 
 
-def test_dsv4_groups_are_uniform_type_with_mixed_block_sizes():
-    """vLLM hands DSv4 its groups wrapped in `UniformTypeKVCacheSpecs`.
+def test_dsv4_groups_have_mixed_block_sizes():
+    """vLLM hands DSv4 one group per manager policy and block size.
 
-    Two consequences for `initialize_kv_cache`, both exercised here: the group
-    spec must be unwrapped before any `isinstance` type test, and block size is
-    not uniform across groups, so it cannot be asserted equal.
+    Block size is not uniform across groups, so `initialize_kv_cache` cannot
+    assert it equal; each group's per-layer specs are plain attention specs.
     """
     from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
-    from vllm.v1.kv_cache_interface import (
-        AttentionSpec,
-        MambaSpec,
-        SlidingWindowMLASpec,
-        UniformTypeKVCacheSpecs,
-    )
+    from vllm.v1.kv_cache_interface import AttentionSpec
 
     # DSv4's real shape: a 1024-token main latent block compressed 4:1, and
     # SWA caches whose block size is that compressed row count (256), capped
     # by the window. Two window sizes give two distinct SWA groups.
     specs: dict = {}
     for i in range(2):
-        specs[f"m.layers.{i}.attn"] = MLAAttentionSpec(
-            block_size=1024,
-            num_kv_heads=1,
-            head_size=640,
-            dtype=torch.uint8,
-            tokens_per_state=4,
-            cache_dtype_str="fp8_ds_mla",
-            model_version="deepseek_v4",
-            alignment=None,
-        )
-        for window, block in ((256, 256), (128, 128)):
-            specs[f"m.layers.{i}.attn.swa_cache_w{window}"] = SlidingWindowMLASpec(
-                block_size=block,
+        specs[f"m.layers.{i}.attn"] = FullAttentionManager.layer_config(
+            MLAAttentionSpec(
+                block_size=1024,
                 num_kv_heads=1,
                 head_size=640,
                 dtype=torch.uint8,
-                sliding_window=window,
+                tokens_per_state=4,
                 cache_dtype_str="fp8_ds_mla",
                 model_version="deepseek_v4",
                 alignment=None,
+            )
+        )
+        for window, block in ((256, 256), (128, 128)):
+            specs[f"m.layers.{i}.attn.swa_cache_w{window}"] = (
+                SlidingWindowManager.layer_config(
+                    MLAAttentionSpec(
+                        block_size=block,
+                        num_kv_heads=1,
+                        head_size=640,
+                        dtype=torch.uint8,
+                        cache_dtype_str="fp8_ds_mla",
+                        model_version="deepseek_v4",
+                        alignment=None,
+                    ),
+                    sliding_window=window,
+                )
             )
 
     config = SimpleNamespace(
@@ -2617,18 +2615,13 @@ def test_dsv4_groups_are_uniform_type_with_mixed_block_sizes():
         scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
     )
     config.cache_config.kv_cache_layout = "BLHNC"
-    grouped = [group.kv_cache_spec for group in get_kv_cache_groups(config, specs)]
-    assert grouped is not None, (
-        "vLLM did not take its DeepseekV4 grouping path for DSv4-shaped specs"
+    grouped = get_kv_cache_groups(config, specs)
+    assert grouped, "vLLM produced no KV cache groups for DSv4-shaped layers"
+    assert all(
+        isinstance(spec, AttentionSpec)
+        for g in grouped
+        for spec in g.kv_cache_specs.values()
     )
-    assert all(isinstance(g, UniformTypeKVCacheSpecs) for g in grouped), (
-        f"expected UniformTypeKVCacheSpecs groups, got "
-        f"{[type(g).__name__ for g in grouped]}"
-    )
-
-    # A bare isinstance test against the group spec sees neither AttentionSpec
-    # nor MambaSpec, which is why the representative spec is peeked at.
-    assert not any(isinstance(g, (AttentionSpec, MambaSpec)) for g in grouped)
 
     block_sizes = {g.block_size for g in grouped}
     assert len(block_sizes) > 1, (
@@ -2752,7 +2745,6 @@ def test_dsv4_csa_allocates_int32_nope_and_rope_arrays():
     per row, so the sparse gather can fetch a token's own 128 RoPE bytes. The
     bytes are the uint8 pair's; overflow overlay hosts copy the NoPE host.
     """
-    from vllm.v1.kv_cache_interface import SlidingWindowMLASpec
 
     def mla(compress_ratio, head_size=640):
         return MLAAttentionSpec(
@@ -2765,12 +2757,11 @@ def test_dsv4_csa_allocates_int32_nope_and_rope_arrays():
         )
 
     def swa():
-        return SlidingWindowMLASpec(
+        return MLAAttentionSpec(
             block_size=64,
             num_kv_heads=1,
             head_size=640,
             dtype=torch.uint8,
-            sliding_window=128,
             alignment=None,
         )
 
@@ -2789,12 +2780,20 @@ def test_dsv4_csa_allocates_int32_nope_and_rope_arrays():
                 "m.layers.0.attn",
                 "m.layers.0.attn.indexer.k_cache",
                 "m.layers.1.attn",
-            ]
+            ],
+            manager_cls=FullAttentionManager,
         ),
-        SimpleNamespace(layer_names=["m.layers.0.attn.compressor.state_cache"]),
-        SimpleNamespace(layer_names=["m.layers.1.attn.compressor.state_cache"]),
         SimpleNamespace(
-            layer_names=["m.layers.0.attn.swa_cache", "m.layers.1.attn.swa_cache"]
+            layer_names=["m.layers.0.attn.compressor.state_cache"],
+            manager_cls=SlidingWindowManager,
+        ),
+        SimpleNamespace(
+            layer_names=["m.layers.1.attn.compressor.state_cache"],
+            manager_cls=SlidingWindowManager,
+        ),
+        SimpleNamespace(
+            layer_names=["m.layers.0.attn.swa_cache", "m.layers.1.attn.swa_cache"],
+            manager_cls=SlidingWindowManager,
         ),
     ]
     for group in groups:
@@ -2961,8 +2960,6 @@ def test_dsv4_request_caps_match_runner_refresh():
     the SWA and compressor-state groups left out, so the two must agree when
     the runner's refresh is given only the compressed-KV group.
     """
-    from vllm.v1.kv_cache_interface import SlidingWindowMLASpec
-
     mla = MLAAttentionSpec(
         block_size=1024,
         num_kv_heads=1,
@@ -2973,23 +2970,29 @@ def test_dsv4_request_caps_match_runner_refresh():
     )
 
     def swa(block_size):
-        return SlidingWindowMLASpec(
+        return MLAAttentionSpec(
             block_size=block_size,
             num_kv_heads=1,
             head_size=640,
             dtype=torch.uint8,
-            sliding_window=128,
             alignment=None,
         )
 
     groups = [
-        SimpleNamespace(layer_names=["m.layers.0.attn"], kv_cache_spec=mla),
+        SimpleNamespace(
+            layer_names=["m.layers.0.attn"],
+            kv_cache_spec=mla,
+            manager_cls=FullAttentionManager,
+        ),
         SimpleNamespace(
             layer_names=["m.layers.0.attn.compressor.state_cache"],
             kv_cache_spec=swa(16),
+            manager_cls=SlidingWindowManager,
         ),
         SimpleNamespace(
-            layer_names=["m.layers.0.attn.swa_cache"], kv_cache_spec=swa(128)
+            layer_names=["m.layers.0.attn.swa_cache"],
+            kv_cache_spec=swa(128),
+            manager_cls=SlidingWindowManager,
         ),
     ]
     tables = [
