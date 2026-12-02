@@ -21,6 +21,7 @@ before they are recorded. These tests pin the decision and the geometry
 configs of each layout, over KV cache configs planned as vLLM plans them.
 """
 
+from collections.abc import Callable
 from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -30,12 +31,16 @@ import torch
 from vllm.config import CacheConfig
 from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
 from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    SlidingWindowManager,
+)
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
+    AttentionSpec,
     KVCacheConfig,
-    KVCacheGroupSpec,
+    KVCacheGroup,
+    KVCacheLayerConfig,
     MLAAttentionSpec,
-    UniformTypeKVCacheSpecs,
 )
 
 from tests.offload.test_offloading_config_build_patch import (
@@ -50,7 +55,7 @@ from vllm_torchtpu.offload import raiden_store
 NUM_BLOCKS = 4
 
 
-def _config(groups: list[tuple[str, object]]) -> KVCacheConfig:
+def _config(kv_cache_groups: list[KVCacheGroup]) -> KVCacheConfig:
     """A worker's KV cache config as vLLM v0.33 plans it
     (`get_kv_cache_config_from_groups`): per group, one tensor for each
     distinct spec, each sized to the whole backing allocation and placed at
@@ -58,13 +63,10 @@ def _config(groups: list[tuple[str, object]]) -> KVCacheConfig:
     more groups have different page sizes; TPU then sets BLHNC (DeepSeek-V4),
     and otherwise resolves the layer-outermost LBNHC (GLM-5.2, DeepSeek-V3.2,
     MiniMax M3)."""
-    kv_cache_groups = [
-        KVCacheGroupSpec(names.split(","), spec) for names, spec in groups
-    ]
     page_sizes = {
         leaf.page_size_bytes
         for group in kv_cache_groups
-        for leaf in raiden_store.iter_leaf_kv_cache_specs(group.kv_cache_spec)
+        for leaf in group.kv_cache_specs.values()
     }
     block_outermost = len(kv_cache_groups) > 1 and len(page_sizes) > 1
     cache_config = CacheConfig(num_gpu_blocks_override=NUM_BLOCKS)
@@ -76,9 +78,18 @@ def _config(groups: list[tuple[str, object]]) -> KVCacheConfig:
     return get_kv_cache_config_from_groups(vllm_config, kv_cache_groups, 1 << 40)
 
 
-def _uniform(block_size: int, leaves: dict[str, object]) -> tuple[str, object]:
-    return ",".join(leaves), UniformTypeKVCacheSpecs(
-        block_size=block_size, kv_cache_specs=leaves
+def _full(spec: AttentionSpec) -> KVCacheLayerConfig:
+    return FullAttentionManager.layer_config(spec)
+
+
+def _group(
+    leaves: dict[str, AttentionSpec],
+    layer_config: Callable[[AttentionSpec], KVCacheLayerConfig] = _full,
+) -> KVCacheGroup:
+    """One block table over `leaves`, allocated by full attention unless
+    `layer_config` gives another manager's policy."""
+    return KVCacheGroup.from_layers(
+        {name: layer_config(spec) for name, spec in leaves.items()}
     )
 
 
@@ -91,7 +102,7 @@ def _minimax_m3(*, int4: bool, layers: int = 3) -> KVCacheConfig:
     dtype = torch.uint8 if int4 else torch.float8_e4m3fn
     kv_width = 2 * head_dim * kv_heads // (2 if int4 else 1)
     index_width = head_dim // 2 + 4 if int4 else head_dim
-    leaves: dict[str, object] = {}
+    leaves: dict[str, AttentionSpec] = {}
     for i in range(layers):
         prefix = f"model.layers.{i}.self_attn.attn"
         leaves[prefix] = MLAAttentionSpec(
@@ -107,17 +118,16 @@ def _minimax_m3(*, int4: bool, layers: int = 3) -> KVCacheConfig:
     for i in range(2):
         # The runner gives each K/V leaf at least its backend page: one fp8
         # KV head's K and V (two rows) padded to four.
-        leaves[f"draft_model.layers.{i}.self_attn.attn"] = FullAttentionSpec(
+        leaves[f"draft_model.layers.{i}.self_attn.attn"] = AttentionSpec(
             block_size=block,
             num_kv_heads=1,
             head_size=head_dim,
             dtype=torch.float8_e4m3fn,
-            sliding_window=4096,
             page_size_padded=PallasAttentionBackend.get_kv_cache_page_size_bytes(
                 block, 1, head_dim, torch.float8_e4m3fn
             ),
         )
-    return _config([_uniform(block, leaves)])
+    return _config([_group(leaves)])
 
 
 def _deepseek_v4() -> KVCacheConfig:
@@ -155,8 +165,13 @@ def _deepseek_v4() -> KVCacheConfig:
     )
     return _config(
         [
-            _uniform(block, {"l0.attn": csa, "l0.indexer": indexer, "l1.attn": hca}),
-            ("l0.swa,l1.swa", swa),
+            _group({"l0.attn": csa, "l0.indexer": indexer, "l1.attn": hca}),
+            _group(
+                {"l0.swa": swa, "l1.swa": swa},
+                lambda spec: SlidingWindowManager.layer_config(
+                    spec, sliding_window=128
+                ),
+            ),
         ]
     )
 
@@ -166,21 +181,20 @@ def _mla_only(*, draft: bool = False) -> KVCacheConfig:
     mla = MLAAttentionSpec(
         block_size=256, num_kv_heads=1, head_size=576, dtype=torch.bfloat16
     )
-    leaves: dict[str, object] = {"l0": mla, "l1": mla, "mtp": mla}
+    leaves: dict[str, AttentionSpec] = {"l0": mla, "l1": mla, "mtp": mla}
     if draft:
         # An EAGLE drafter's K/V next to the target's MLA caches.
-        leaves["draft"] = FullAttentionSpec(
+        leaves["draft"] = AttentionSpec(
             block_size=256, num_kv_heads=8, head_size=128, dtype=torch.bfloat16
         )
-        return _config([_uniform(256, leaves)])
-    return _config([("l0,l1,mtp", mla)])
+    return _config([_group(leaves)])
 
 
 def _dense() -> KVCacheConfig:
-    attn = FullAttentionSpec(
+    attn = AttentionSpec(
         block_size=256, num_kv_heads=8, head_size=128, dtype=torch.bfloat16
     )
-    return _config([("l0,l1", attn)])
+    return _config([_group({"l0": attn, "l1": attn})])
 
 
 def _deepseek_v3_2() -> KVCacheConfig:
@@ -191,8 +205,7 @@ def _deepseek_v3_2() -> KVCacheConfig:
     block = 256
     return _config(
         [
-            _uniform(
-                block,
+            _group(
                 {
                     "l0.attn": MLAAttentionSpec(
                         block_size=block,
@@ -290,9 +303,9 @@ def test_vllm_planned_tensors_span_the_whole_allocation():
     # sets to the whole allocation: every leaf's page for one block, the
     # drafter's padded backend page included.
     worker = _LAYOUTS["minimax_m3_int4"]
-    leaves = worker.kv_cache_groups[0].kv_cache_spec.kv_cache_specs.values()
+    leaves = worker.kv_cache_groups[0].kv_cache_specs.values()
     drafter_pages = [
-        leaf.page_size_bytes for leaf in leaves if type(leaf) is FullAttentionSpec
+        leaf.page_size_bytes for leaf in leaves if type(leaf) is AttentionSpec
     ]
     assert drafter_pages == [_DRAFTER[-1]] * 2
     assert {t.size for t in worker.kv_cache_tensors} == {
