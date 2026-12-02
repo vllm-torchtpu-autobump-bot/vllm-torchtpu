@@ -214,7 +214,7 @@ def all_ranks_kv_bytes_per_block() -> int | None:
 # Per-layer KV cache specs of every worker, recorded from the per-worker KV
 # cache configs with the bytes per block (see
 # ``_patch_vllm_offload_all_ranks_kv_bytes``). The scheduler's own config keeps
-# one spec per `UniformTypeKVCacheSpecs` group, so this is where it sees every
+# only one spec per group, so this is where it sees every
 # layer. None until recorded.
 _all_ranks_leaf_kv_cache_specs: tuple[Any, ...] | None = None
 
@@ -232,7 +232,7 @@ def record_all_ranks_leaf_kv_cache_specs(
         leaf
         for cfg in kv_cache_configs
         for group in cfg.kv_cache_groups
-        for leaf in iter_leaf_kv_cache_specs(group.kv_cache_spec)
+        for leaf in iter_leaf_kv_cache_specs(group)
     )
     return _all_ranks_leaf_kv_cache_specs
 
@@ -253,15 +253,9 @@ def _require_all_ranks_leaf_kv_cache_specs() -> tuple[Any, ...]:
     return leaves
 
 
-def iter_leaf_kv_cache_specs(kv_cache_spec):
-    """Yield the per-layer specs behind a KV cache group spec."""
-    from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
-
-    if isinstance(kv_cache_spec, UniformTypeKVCacheSpecs):
-        for leaf in kv_cache_spec.kv_cache_specs.values():
-            yield from iter_leaf_kv_cache_specs(leaf)
-    else:
-        yield kv_cache_spec
+def iter_leaf_kv_cache_specs(group):
+    """Yield the per-layer specs of a `KVCacheGroup`."""
+    yield from group.kv_cache_specs.values()
 
 
 def _attention_geometry_key(spec: Any) -> tuple[Any, ...]:
@@ -1810,7 +1804,7 @@ def _resolve_multi_shapes_kv_geometry(
     MLA-family leaves are read from `kv_cache_config`. Every other leaf is
     read from the per-layer specs of all workers
     (`record_all_ranks_leaf_kv_cache_specs`): the scheduler's config keeps
-    one spec per `UniformTypeKVCacheSpecs` group, where a drafter's K/V
+    one spec per group, where a drafter's K/V
     layers hide behind the target's MLA leaf, and only the scheduler's
     geometry keys the offload namespace. The scheduler still sees one MLA
     leaf per group (#3688).
@@ -1828,7 +1822,7 @@ def _resolve_multi_shapes_kv_geometry(
         leaf
         for group in kv_cache_config.kv_cache_groups
         if not issubclass(group.manager_cls, SlidingWindowManager)
-        for leaf in iter_leaf_kv_cache_specs(group.kv_cache_spec)
+        for leaf in iter_leaf_kv_cache_specs(group)
         if isinstance(leaf, MLAAttentionSpec)
     ]
     leaves.extend(
@@ -1999,16 +1993,10 @@ def _iter_named_kv_leaves(
 ) -> Iterator[tuple[str, FullAttentionSpec]]:
     """Yield `(layer_name, spec)` for each full-attention, non-MLA (K/V)
     layer of `kv_cache_config`."""
-    from vllm.v1.kv_cache_interface import MLAAttentionSpec, UniformTypeKVCacheSpecs
+    from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
     for group in kv_cache_config.kv_cache_groups:
-        spec = group.kv_cache_spec
-        named = (
-            spec.kv_cache_specs.items()
-            if isinstance(spec, UniformTypeKVCacheSpecs)
-            else ((name, spec) for name in group.layer_names)
-        )
-        for name, leaf in named:
+        for name, leaf in group.kv_cache_specs.items():
             if isinstance(leaf, FullAttentionSpec) and not isinstance(
                 leaf, MLAAttentionSpec
             ):
