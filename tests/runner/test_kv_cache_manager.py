@@ -39,6 +39,10 @@ from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.v1.attention.backend import AttentionType
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    SlidingWindowManager,
+)
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
     KVCacheConfig,
@@ -61,9 +65,6 @@ from vllm_torchtpu.layers.adapter.attention import (
     PallasBatchedRPAAttentionBackend,
     PallasMLAttentionBackend,
     VllmTPUDeepseekV32IndexerBackend,
-)
-from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v4.deepseek_v4_compressor import (
-    RunLocalStateSpec,
 )
 from vllm_torchtpu.layers.adapter.owned_kv_cache import TpuOwnedKVCache
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadataBuilder
@@ -2310,13 +2311,13 @@ def test_dsv4_layer_classification():
     """Every DSv4 layer is sorted by the kernel that reads its array.
 
     Mirrors the reference (`tpu_inference/runner/kv_cache_manager.py`):
-    MLAAttentionSpec layers anchor the overlays, `*.compressor.state_cache`
-    layers are placed afterwards, and SWA layers stay grouped because layers
-    of one cache group share a block table. A layer matching none of the
-    three is a layout change the overlay plan cannot absorb, so it raises
-    rather than being silently left without an array.
+    full-attention MLAAttentionSpec layers anchor the overlays, sliding-window
+    `*.compressor.state_cache` layers are placed afterwards, and SWA layers
+    stay grouped because layers of one cache group share a block table. A
+    layer matching none of the three is a layout change the overlay plan
+    cannot absorb, so it raises rather than being silently left without an
+    array.
     """
-    from vllm.v1.kv_cache_interface import SlidingWindowMLASpec
 
     def mla(compress_ratio, head_size=640):
         return MLAAttentionSpec(
@@ -2329,12 +2330,11 @@ def test_dsv4_layer_classification():
         )
 
     def swa():
-        return SlidingWindowMLASpec(
+        return MLAAttentionSpec(
             block_size=128,
             num_kv_heads=1,
             head_size=640,
             dtype=torch.uint8,
-            sliding_window=128,
             alignment=None,
         )
 
@@ -2352,11 +2352,16 @@ def test_dsv4_layer_classification():
                 "m.layers.0.attn",
                 "m.layers.1.attn",
                 "m.layers.0.attn.indexer.k_cache",
-                "m.layers.0.attn.compressor.state_cache",
-            ]
+            ],
+            manager_cls=FullAttentionManager,
         ),
         SimpleNamespace(
-            layer_names=["m.layers.0.attn.swa_cache", "m.layers.1.attn.swa_cache"]
+            layer_names=["m.layers.0.attn.compressor.state_cache"],
+            manager_cls=SlidingWindowManager,
+        ),
+        SimpleNamespace(
+            layer_names=["m.layers.0.attn.swa_cache", "m.layers.1.attn.swa_cache"],
+            manager_cls=SlidingWindowManager,
         ),
     ]
 
@@ -2376,7 +2381,9 @@ def test_dsv4_layer_classification():
     # Grouped, not flattened: position within the group picks the host array.
     assert swa_groups == [["m.layers.0.attn.swa_cache", "m.layers.1.attn.swa_cache"]]
 
-    stray = SimpleNamespace(layer_names=["m.layers.0.mystery"])
+    stray = SimpleNamespace(
+        layer_names=["m.layers.0.mystery"], manager_cls=SlidingWindowManager
+    )
     with pytest.raises(ValueError, match="no known role"):
         DsV4KVCacheAllocator(runner)._classify_ds_v4_layers(
             SimpleNamespace(kv_cache_groups=groups + [stray]),
@@ -2384,19 +2391,31 @@ def test_dsv4_layer_classification():
         )
 
 
-def test_dsv4_classification_refuses_a_group_mixing_run_local_state():
-    """vLLM can group the run-local HCA state with a cacheable SWA cache of the
-    same window and block size; the group would then be cached wrongly."""
-    from vllm.v1.kv_cache_interface import SlidingWindowMLASpec
+def test_dsv4_run_local_state_never_shares_a_group_with_a_cacheable_window():
+    """The run-local HCA state and a cacheable SWA cache of the same window and
+    block size must not share a group, or the group would be cached wrongly.
+    Their manager params differ, so vLLM refuses to group them."""
+    from vllm.v1.kv_cache_interface import KVCacheGroup
 
-    def window(cls):
-        return cls(
-            block_size=128,
-            num_kv_heads=1,
-            head_size=640,
-            dtype=torch.uint8,
-            sliding_window=128,
-            alignment=None,
+    window = MLAAttentionSpec(
+        block_size=128,
+        num_kv_heads=1,
+        head_size=640,
+        dtype=torch.uint8,
+        alignment=None,
+    )
+    run_local = SlidingWindowManager.layer_config(
+        window, sliding_window=128, rebuilt_by_replay=True
+    )
+    cacheable = SlidingWindowManager.layer_config(window, sliding_window=128)
+    assert not SlidingWindowManager.prefix_cacheable(run_local.manager_config)
+    assert SlidingWindowManager.prefix_cacheable(cacheable.manager_config)
+    with pytest.raises(AssertionError, match="share a manager policy"):
+        KVCacheGroup.from_layers(
+            {
+                "m.layers.0.attn.swa_cache": cacheable,
+                "m.layers.1.attn.compressor.state_cache": run_local,
+            }
         )
 
     specs = {
@@ -2408,32 +2427,28 @@ def test_dsv4_classification_refuses_a_group_mixing_run_local_state():
             tokens_per_state=4,
             alignment=None,
         ),
-        "m.layers.1.attn.compressor.state_cache": window(RunLocalStateSpec),
-        "m.layers.0.attn.swa_cache": window(SlidingWindowMLASpec),
+        "m.layers.1.attn.compressor.state_cache": window,
+        "m.layers.0.attn.swa_cache": window,
     }
     runner = MagicMock()
     runner.shared_kv_cache_layers = {}
-    mla = SimpleNamespace(layer_names=["m.layers.0.attn"])
-    mixed = SimpleNamespace(
-        layer_names=[
+    mla = SimpleNamespace(
+        layer_names=["m.layers.0.attn"], manager_cls=FullAttentionManager
+    )
+    separate = [mla] + [
+        SimpleNamespace(layer_names=[n], manager_cls=SlidingWindowManager)
+        for n in (
             "m.layers.0.attn.swa_cache",
             "m.layers.1.attn.compressor.state_cache",
-        ]
-    )
-
-    with pytest.raises(ValueError, match="mixes RunLocalStateSpec layers"):
-        DsV4KVCacheAllocator(runner)._classify_ds_v4_layers(
-            SimpleNamespace(kv_cache_groups=[mla, mixed]), specs.__getitem__
         )
-
-    separate = [mla] + [SimpleNamespace(layer_names=[n]) for n in mixed.layer_names]
+    ]
     _, swa_groups, state_names = DsV4KVCacheAllocator(runner)._classify_ds_v4_layers(
         SimpleNamespace(kv_cache_groups=separate), specs.__getitem__
     )
     assert swa_groups == [["m.layers.0.attn.swa_cache"]]
     assert state_names == ["m.layers.1.attn.compressor.state_cache"]
 
-    # A shared layer has no spec of its own, so the check must skip it too.
+    # A shared layer has no spec of its own, so classification must skip it.
     shared = "m.layers.2.attn.compressor.state_cache"
     runner.shared_kv_cache_layers = {shared: "m.layers.1.attn.compressor.state_cache"}
     separate[-1].layer_names.append(shared)
