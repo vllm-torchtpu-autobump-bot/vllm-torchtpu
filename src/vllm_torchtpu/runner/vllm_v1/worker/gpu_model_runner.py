@@ -87,10 +87,10 @@ from vllm.utils.torch_utils import (
     kv_cache_dtype_str_to_dtype,
 )
 from vllm.v1.core.sched.output import NewRequestData
+from vllm.v1.core.single_type_kv_cache_manager import get_kv_cache_kind
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheSpecKind,
-    get_kv_cache_spec_kind,
 )
 from vllm.v1.outputs import (
     KVConnectorOutput,
@@ -1464,17 +1464,15 @@ class GPUModelRunner(LoRAModelRunnerMixin, ECConnectorModelRunnerMixin):
         slot_mapping_modes = []
         max_model_len = max(self.max_model_len, self.max_encoder_len)
         for kv_cache_group in kv_cache_config.kv_cache_groups:
-            kv_cache_spec = kv_cache_group.kv_cache_spec
-            kv_cache_spec_kind = get_kv_cache_spec_kind(kv_cache_spec)
-            if kv_cache_spec_kind == KVCacheSpecKind.ENCODER_ONLY_ATTENTION:
-                continue
-            block_size = kv_cache_spec.block_size
-            block_sizes.append(block_size)
-            if kv_cache_spec_kind == KVCacheSpecKind.MAMBA:
+            kv_cache_kind = get_kv_cache_kind(
+                kv_cache_group.manager_config, kv_cache_group.distinct_specs
+            )
+            block_sizes.append(kv_cache_group.block_size)
+            if kv_cache_kind == KVCacheSpecKind.MAMBA:
                 slot_mapping_modes.append(SlotMappingMode.NONE)
             else:
                 slot_mapping_modes.append(SlotMappingMode.TOKEN_TO_KV_SLOT)
-            max_num_blocks_per_req = kv_cache_spec.max_num_blocks_per_req(
+            max_num_blocks_per_req = kv_cache_group.max_num_blocks_per_req(
                 self.vllm_config, max_model_len
             )
             max_num_blocks.append(max_num_blocks_per_req)
