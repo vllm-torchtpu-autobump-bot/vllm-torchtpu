@@ -23,7 +23,8 @@ from vllm.v1.attention.backends.mla.sparse_swa import (
     DeepseekSparseSWABackend,
     DeepseekV4SWACache,
 )
-from vllm.v1.kv_cache_interface import KVCacheSpec, SlidingWindowMLASpec
+from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+from vllm.v1.kv_cache_interface import KVCacheLayerConfig, MLAAttentionSpec
 
 from vllm_torchtpu.kernels.deepseek_v4.core_attention.mla import (
     mla_ragged_paged_attention,
@@ -305,7 +306,7 @@ class VllmDeepseekV4SWACache(DeepseekV4SWACache):
             backend_cls=backend_cls or VllmDeepseekSparseSWABackend,
         )
         # Initialize with default block size at construction time;
-        # get_kv_cache_spec recomputes self.block_size from finalized runtime config.
+        # get_kv_cache_config recomputes self.block_size from finalized runtime config.
         self.block_size = self._swa_block_size(cache_config.block_size, window_size)
 
     @staticmethod
@@ -324,19 +325,21 @@ class VllmDeepseekV4SWACache(DeepseekV4SWACache):
             return block_size
         return min(block_size, window_size)
 
-    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
         # Update self.block_size so the returned spec and the Pallas kernel's
         # logical_page_size in attention.py agree on the final runtime block size.
         self.block_size = self._swa_block_size(
             vllm_config.cache_config.block_size, self.window_size
         )
         # `mla_swa` keeps the SWA entries as raw bf16, packed as uint8.
-        return SlidingWindowMLASpec(
+        spec = MLAAttentionSpec(
             block_size=self.block_size,
             num_kv_heads=1,
             head_size=1024,
             dtype=torch.uint8,
-            sliding_window=self.window_size,
             cache_dtype_str=self.cache_config.cache_dtype,
             alignment=None,
+        )
+        return SlidingWindowManager.layer_config(
+            spec, sliding_window=self.window_size, bounded_replay=self.bounded_replay
         )
