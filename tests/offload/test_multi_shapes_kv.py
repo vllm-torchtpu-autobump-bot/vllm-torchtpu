@@ -35,7 +35,6 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroupSpec,
     MLAAttentionSpec,
-    SlidingWindowMLASpec,
     UniformTypeKVCacheSpecs,
 )
 
@@ -146,12 +145,13 @@ def _deepseek_v4() -> KVCacheConfig:
         dtype=torch.uint8,
         tokens_per_state=4,
     )
-    swa = SlidingWindowMLASpec(
+    # The 128-token window belongs to the SWA group's `SlidingWindowManager`
+    # config, not to its spec.
+    swa = MLAAttentionSpec(
         block_size=128,
         num_kv_heads=1,
         head_size=1024,
         dtype=torch.uint8,
-        sliding_window=128,
     )
     return _config(
         [

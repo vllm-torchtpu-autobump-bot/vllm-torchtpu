@@ -3045,10 +3045,19 @@ class TestMultiShapesGeometry(unittest.TestCase):
         )
 
     @staticmethod
-    def _resolve(*group_specs, recorded=None, through_kernel_geometry=False):
+    def _resolve(
+        *group_specs, recorded=None, through_kernel_geometry=False, sliding=()
+    ):
         """Resolve `group_specs` as one worker's groups; the recorded
         per-layer specs default to that worker's. `through_kernel_geometry`
-        goes through `resolve_kernel_geometry`, which decides the path."""
+        goes through `resolve_kernel_geometry`, which decides the path. A
+        `SlidingWindowManager` allocates the groups of the specs in
+        `sliding`, a `FullAttentionManager` the others."""
+        from vllm.v1.core.single_type_kv_cache_manager import (
+            FullAttentionManager,
+            SlidingWindowManager,
+        )
+
         from vllm_torchtpu.offload import raiden_store as rs
 
         resolve = (
@@ -3058,7 +3067,15 @@ class TestMultiShapesGeometry(unittest.TestCase):
         )
 
         kv_cache_config = SimpleNamespace(
-            kv_cache_groups=[SimpleNamespace(kv_cache_spec=s) for s in group_specs]
+            kv_cache_groups=[
+                SimpleNamespace(
+                    kv_cache_spec=s,
+                    manager_cls=(
+                        SlidingWindowManager if s in sliding else FullAttentionManager
+                    ),
+                )
+                for s in group_specs
+            ]
         )
         if recorded is None:
             recorded = tuple(
@@ -3078,21 +3095,17 @@ class TestMultiShapesGeometry(unittest.TestCase):
             return multi_shapes_leaf_block_shape(MagicMock(), leaf)
 
     def test_leaf_block_shapes(self):
-        from vllm.v1.kv_cache_interface import SlidingWindowMLASpec
-
         mla = self._mla()
         self.assertEqual(self._leaf_shape(mla), (mla.num_states, 1, 576))
         # The backend page (8 KV heads x K/V packed two per fp16 sublane)
         # and the page bytes.
         self.assertEqual(self._leaf_shape(self._full()), (256, 8, 2, 128, 1048576))
-        swa_mla = SlidingWindowMLASpec(
-            block_size=64,
-            num_kv_heads=1,
-            head_size=576,
-            dtype=torch.bfloat16,
-            sliding_window=128,
-        )
-        self.assertIsNone(self._leaf_shape(swa_mla))
+        # A sliding-window MLA cache (an MLA spec in a sliding-window group)
+        # adds no shape and anchors no block size.
+        swa_mla = self._mla(block_size=64)
+        block_size, shapes, _, _ = self._resolve(mla, swa_mla, sliding=(swa_mla,))
+        self.assertEqual(block_size, 256)
+        self.assertEqual(shapes, {(mla.num_states, 1, 576)})
 
     def test_full_attention_leaf_hashes_the_padded_backend_page(self):
         # fp8 packs four values per sublane, so one KV head's K and V (two
@@ -3263,17 +3276,9 @@ class TestMultiShapesGeometry(unittest.TestCase):
             self._resolve(self._mla(block_size=256), self._full(block_size=128))
 
     def test_rejects_layout_without_full_attention_anchor(self):
-        from vllm.v1.kv_cache_interface import SlidingWindowMLASpec
-
-        swa_mla = SlidingWindowMLASpec(
-            block_size=64,
-            num_kv_heads=1,
-            head_size=576,
-            dtype=torch.bfloat16,
-            sliding_window=128,
-        )
+        swa_mla = self._mla(block_size=64)
         with self.assertRaisesRegex(ValueError, "no full-attention layer"):
-            self._resolve(swa_mla)
+            self._resolve(swa_mla, sliding=(swa_mla,))
 
 
 class TestMultiShapesFullAttentionLeaf(unittest.TestCase):

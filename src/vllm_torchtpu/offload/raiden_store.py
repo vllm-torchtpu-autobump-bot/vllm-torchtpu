@@ -301,13 +301,13 @@ def has_multi_shapes_kv_caches() -> bool:
 
     Raises RuntimeError when nothing was recorded.
     """
-    from vllm.v1.kv_cache_interface import MLAAttentionSpec, SlidingWindowMLASpec
+    from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
     leaves = _require_all_ranks_leaf_kv_cache_specs()
     geometries = {
         _attention_geometry_key(leaf)
         for leaf in leaves
-        if isinstance(leaf, (MLAAttentionSpec, SlidingWindowMLASpec))
+        if isinstance(leaf, MLAAttentionSpec)
     }
     return len(geometries) > 1
 
@@ -1753,7 +1753,7 @@ def _attention_backend_page(
 
 def multi_shapes_leaf_block_shape(
     vllm_config: VllmConfig, leaf: KVCacheSpec
-) -> tuple[int, ...] | None:
+) -> tuple[int, ...]:
     """Per-block geometry one leaf spec adds to a multi-shape KV layout.
 
     - MLA cache: ``(num_states, num_kv_heads, head_size)``, one row per token.
@@ -1765,15 +1765,15 @@ def multi_shapes_leaf_block_shape(
       the head and lane padding and the KV cache layout; `page_size_bytes`
       carries any `page_size_padded`, which can exceed the backend page (the
       runner pads every attention spec to the largest page).
-    - Sliding-window MLA caches (DSv4) add no shape: they ride on the MLA
-      anchor block.
+
+    Sliding-window MLA caches (DSv4) add no shape: they ride on the MLA
+    anchor block, so `_resolve_multi_shapes_kv_geometry` leaves out the
+    groups a `SlidingWindowManager` allocates before calling this.
 
     Raises NotImplementedError for a leaf the per-array path cannot register.
     """
-    from vllm.v1.kv_cache_interface import MLAAttentionSpec, SlidingWindowMLASpec
+    from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
-    if isinstance(leaf, SlidingWindowMLASpec):
-        return None
     if isinstance(leaf, MLAAttentionSpec):
         return (leaf.num_states, leaf.num_kv_heads, leaf.head_size)
     if not isinstance(leaf, FullAttentionSpec):
@@ -1819,30 +1819,30 @@ def _resolve_multi_shapes_kv_geometry(
     holds, so full-attention leaves come here only next to MLA-family
     layers of two or more geometries.
     """
-    from vllm.v1.kv_cache_interface import MLAAttentionSpec, SlidingWindowMLASpec
+    from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+    from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
-    mla_family = (MLAAttentionSpec, SlidingWindowMLASpec)
+    # Sliding-window MLA caches (DSv4) are MLA specs in groups a
+    # `SlidingWindowManager` allocates; they add no shape and anchor no block.
     leaves = [
         leaf
         for group in kv_cache_config.kv_cache_groups
+        if not issubclass(group.manager_cls, SlidingWindowManager)
         for leaf in iter_leaf_kv_cache_specs(group.kv_cache_spec)
-        if isinstance(leaf, mla_family)
+        if isinstance(leaf, MLAAttentionSpec)
     ]
     leaves.extend(
         dict.fromkeys(
             leaf
             for leaf in _require_all_ranks_leaf_kv_cache_specs()
-            if not isinstance(leaf, mla_family)
+            if not isinstance(leaf, MLAAttentionSpec)
         )
     )
     # One entry per full-attention cache (MLA or K/V); validates every leaf.
-    per_block_shapes: set[tuple[int, ...]] = set()
-    kv_dtypes: set[object] = set()
-    for leaf in leaves:
-        shape = multi_shapes_leaf_block_shape(vllm_config, leaf)
-        if shape is not None:
-            per_block_shapes.add(shape)
-            kv_dtypes.add(leaf.dtype)
+    per_block_shapes = {
+        multi_shapes_leaf_block_shape(vllm_config, leaf) for leaf in leaves
+    }
+    kv_dtypes: set[object] = {leaf.dtype for leaf in leaves}
 
     # Full-attention leaves (MLA ones included) anchor the block size.
     anchors = [leaf for leaf in leaves if isinstance(leaf, FullAttentionSpec)]
@@ -1873,18 +1873,16 @@ def multi_shapes_kv_leaf_counts(
     the offload namespace too. Read from the recorded per-layer specs, so
     the scheduler and the workers count alike.
     """
-    from vllm.v1.kv_cache_interface import MLAAttentionSpec, SlidingWindowMLASpec
+    from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
     leaves = Counter(
         leaf
         for leaf in _require_all_ranks_leaf_kv_cache_specs()
-        if not isinstance(leaf, (MLAAttentionSpec, SlidingWindowMLASpec))
+        if not isinstance(leaf, MLAAttentionSpec)
     )
     counts: Counter[tuple[int, ...]] = Counter()
     for leaf, count in leaves.items():
-        shape = multi_shapes_leaf_block_shape(vllm_config, leaf)
-        if shape is not None:
-            counts[shape] += count
+        counts[multi_shapes_leaf_block_shape(vllm_config, leaf)] += count
     return tuple(sorted(counts.items()))
 
 
@@ -2040,7 +2038,7 @@ def check_kv_leaves_registered(
     assert isinstance(per_block_shapes, set)
     for name, leaf in kv_leaves:
         shape = multi_shapes_leaf_block_shape(vllm_config, leaf)
-        assert shape is not None and shape in per_block_shapes, (
+        assert shape in per_block_shapes, (
             f"TPURaidenOffloadingConnector: K/V layer {name!r} geometry {shape} "
             f"is not in the hashed shapes {sorted(per_block_shapes)}"
         )
